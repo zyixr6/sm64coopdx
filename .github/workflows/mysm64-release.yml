@@ -89,11 +89,14 @@ jobs:
           rm -rf build-src
           git clone --depth 1 --branch "$TAG" https://github.com/coop-deluxe/sm64coopdx.git build-src
           cd build-src
-          if ! git apply --3way --whitespace=nowarn ../patches/mysm64-join-coopnet.patch; then
-            echo "patch_failed=true" >> "$GITHUB_OUTPUT"
-            exit 1
-          fi
-          echo "Patch applied cleanly to $TAG"
+          for p in ../patches/mysm64-join-coopnet.patch ../patches/mysm64-lock-gamepad.patch; do
+            echo "Applying $p..."
+            if ! git apply --3way --whitespace=nowarn "$p"; then
+              echo "patch_failed=true" >> "$GITHUB_OUTPUT"
+              exit 1
+            fi
+          done
+          echo "All patches applied cleanly to $TAG"
 
       - name: Open issue on patch conflict
         if: failure() && steps.patch.outcome == 'failure'
@@ -106,7 +109,7 @@ jobs:
           if ($existing -eq "0") {
             gh issue create -R "${{ github.repository }}" `
               --title "Patch conflict on upstream $env:TAG" `
-              --body "The automated MySM64 CoopDX build failed to apply ``patches/mysm64-join-coopnet.patch`` onto upstream ``coop-deluxe/sm64coopdx`` tag ``$env:TAG``. Update the patch and re-run the workflow."
+              --body "The automated MySM64 CoopDX build failed to apply MySM64 patches (``mysm64-join-coopnet.patch``, ``mysm64-lock-gamepad.patch``) onto upstream ``coop-deluxe/sm64coopdx`` tag ``$env:TAG``. Update the patch and re-run the workflow."
           }
 
       - name: Build sm64coopdx for Windows
@@ -125,6 +128,10 @@ jobs:
             echo "ERROR: --join-coopnet marker missing from built sm64coopdx.exe!"
             exit 1
           fi
+          if ! grep -qa -- "MYSM64_LOCK_PAD" sm64coopdx.exe; then
+            echo "ERROR: MYSM64_LOCK_PAD marker missing from built sm64coopdx.exe!"
+            exit 1
+          fi
           ITEMS=()
           for item in dynos lang mods palettes coop.map discord_game_sdk.dll sm64coopdx.exe coopdx_updater.exe; do
             if [ -e "$item" ]; then
@@ -141,7 +148,7 @@ jobs:
           TAG: ${{ needs.check-upstream.outputs.tag }}
         run: |
           $zip = "build-src/build/us_pc/sm64coopdx_Windows.zip"
-          $notes = "Automated MySM64 build of SM64CoopDX $env:TAG with ``--join-coopnet <password>`` automatic party join support.`n`nBased on upstream release ``coop-deluxe/sm64coopdx`` $env:TAG."
+          $notes = "Automated MySM64 build of SM64CoopDX $env:TAG with ``--join-coopnet <password>`` automatic party join and ``MYSM64_LOCK_PAD`` splitscreen controller isolation support.`n`nBased on upstream release ``coop-deluxe/sm64coopdx`` $env:TAG."
           $exists = $true
           try {
             gh release view $env:TAG -R "${{ github.repository }}" | Out-Null
