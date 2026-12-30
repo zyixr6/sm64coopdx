@@ -1,0 +1,170 @@
+diff --git a/src/pc/controller/controller_sdl.c b/src/pc/controller/controller_sdl.c
+index 29f48ea..b169f09 100644
+--- a/src/pc/controller/controller_sdl.c
++++ b/src/pc/controller/controller_sdl.c
+@@ -1,4 +1,5 @@
+ #include <stdio.h>
++#include <stdlib.h>
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <math.h>
+@@ -51,6 +52,47 @@ static u32 last_mouse = VK_INVALID;
+ static u32 last_joybutton = VK_INVALID;
+ static u32 last_gamepad = 0;
+ 
++static bool sLockPadActive = false;
++static Uint16 sLockPadVid = 0;
++static Uint16 sLockPadPid = 0;
++static int sLockPadOcc = 0;
++static SDL_JoystickID sLastLockedInstId = -1;
++
++static void controller_sdl_parse_lock(void) {
++    sLockPadActive = false;
++    sLockPadVid = 0;
++    sLockPadPid = 0;
++    sLockPadOcc = 0;
++    sLastLockedInstId = -1;
++    const char *lock_env = getenv("MYSM64_LOCK_PAD");
++    if (lock_env && lock_env[0] != '\0') {
++        unsigned int vid = 0, pid = 0;
++        int occ = 0;
++        if (sscanf(lock_env, "%x:%x:%d", &vid, &pid, &occ) == 3 && (vid != 0 || pid != 0) && occ >= 0) {
++            sLockPadActive = true;
++            sLockPadVid = (Uint16)vid;
++            sLockPadPid = (Uint16)pid;
++            sLockPadOcc = occ;
++            printf("Gamepad locked to VID=%04x PID=%04x occ=%d\n", sLockPadVid, sLockPadPid, sLockPadOcc);
++        }
++    }
++}
++
++static int controller_sdl_find_locked_index(void) {
++    int count = SDL_NumJoysticks();
++    int seen = 0;
++    for (int i = 0; i < count; ++i) {
++        if (SDL_JoystickGetDeviceVendor(i) == sLockPadVid &&
++            SDL_JoystickGetDeviceProduct(i) == sLockPadPid) {
++            if (seen == sLockPadOcc) {
++                return i;
++            }
++            ++seen;
++        }
++    }
++    return -1;
++}
++
+ static s16 invert_s16(s16 val) {
+     if (val == -0x8000) return 0x7FFF;
+     return (s16)(-(s32)val);
+@@ -142,6 +184,7 @@ static void controller_sdl_init(void) {
+     if (gNewCamera.isMouse) { controller_mouse_enter_relative(); }
+     controller_mouse_read_relative();
+ 
++    controller_sdl_parse_lock();
+     controller_sdl_bind();
+ 
+     init_ok = true;
+@@ -182,6 +225,16 @@ static inline void update_button(const int i, const bool new) {
+     }
+ }
+ 
++static void controller_sdl_close_handles(void) {
++    if (sdl_haptic) { SDL_HapticClose(sdl_haptic); sdl_haptic = NULL; }
++    if (sdl_cntrl) { SDL_GameControllerClose(sdl_cntrl); sdl_cntrl = NULL; }
++    if (sdl_joystick) { SDL_JoystickClose(sdl_joystick); sdl_joystick = NULL; }
++    for (int i = 0; i < MAX_JOYBUTTONS; ++i) {
++        update_button(i, false);
++    }
++    last_joybutton = VK_INVALID;
++}
++
+ static inline void update_analog_stick(s8 *stick_x, s8 *stick_y,
+                                         int16_t input_x, int16_t input_y) {
+     float magnitude_sq = (float)(input_x * input_x) + (float)(input_y * input_y);
+@@ -245,16 +298,48 @@ static void controller_sdl_read(OSContPad *pad) {
+     SDL_GameControllerUpdate();
+ 
+     if (sdl_cntrl != NULL && !SDL_GameControllerGetAttached(sdl_cntrl)) {
+-        SDL_HapticClose(sdl_haptic);
+-        SDL_GameControllerClose(sdl_cntrl);
+-        sdl_cntrl = NULL;
+-        sdl_haptic = NULL;
++        controller_sdl_close_handles();
++        sLastLockedInstId = -1;
++    }
++    if (sdl_joystick != NULL && !SDL_JoystickGetAttached(sdl_joystick)) {
++        controller_sdl_close_handles();
++        sLastLockedInstId = -1;
+     }
+ 
+-    if ((!sdl_cntrl && !sdl_joystick) || last_gamepad != configGamepadNumber) {
+-        if (sdl_haptic) { SDL_HapticClose(sdl_haptic); sdl_haptic = NULL; }
+-        if (sdl_cntrl) { SDL_GameControllerClose(sdl_cntrl); sdl_cntrl = NULL; }
+-        if (sdl_joystick) { SDL_JoystickClose(sdl_joystick); sdl_joystick = NULL; }
++    if (sLockPadActive) {
++        int target_idx = controller_sdl_find_locked_index();
++        if (target_idx < 0) {
++            if (sdl_cntrl || sdl_joystick || sdl_haptic) {
++                controller_sdl_close_handles();
++            }
++            sLastLockedInstId = -1;
++            return;
++        }
++        SDL_JoystickID target_inst = SDL_JoystickGetDeviceInstanceID(target_idx);
++        if (target_inst < 0) {
++            return;
++        }
++        if ((!sdl_cntrl && !sdl_joystick) || sLastLockedInstId != target_inst) {
++            controller_sdl_close_handles();
++            sLastLockedInstId = target_inst;
++            if (SDL_IsGameController(target_idx)) {
++                sdl_cntrl = SDL_GameControllerOpen(target_idx);
++                if (sdl_cntrl != NULL) {
++                    sdl_haptic = controller_sdl_init_haptics(target_idx);
++                } else {
++                    sLastLockedInstId = -1;
++                    return;
++                }
++            } else {
++                sdl_joystick = SDL_JoystickOpen(target_idx);
++                if (!sdl_joystick) {
++                    sLastLockedInstId = -1;
++                    return;
++                }
++            }
++        }
++    } else if ((!sdl_cntrl && !sdl_joystick) || last_gamepad != configGamepadNumber) {
++        controller_sdl_close_handles();
+         last_gamepad = configGamepadNumber;
+         if (SDL_IsGameController(configGamepadNumber)) {
+             sdl_cntrl = SDL_GameControllerOpen(configGamepadNumber);
+@@ -351,7 +436,7 @@ static void controller_sdl_rumble_play(f32 strength, f32 length) {
+     } else {
+ #if SDL_VERSION_ATLEAST(2,0,18)
+         uint16_t scaled_strength = strength * pow(2, 16) - 1;
+-        if (SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
++        if (sdl_cntrl && SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
+             SDL_GameControllerRumble(sdl_cntrl, scaled_strength, scaled_strength, (u32)(length * 1000.0f));
+         }
+ #endif
+@@ -363,7 +448,7 @@ static void controller_sdl_rumble_stop(void) {
+         SDL_HapticRumbleStop(sdl_haptic);
+     } else {
+ #if SDL_VERSION_ATLEAST(2,0,18)
+-        if (SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
++        if (sdl_cntrl && SDL_GameControllerHasRumble(sdl_cntrl) == SDL_TRUE) {
+             SDL_GameControllerRumble(sdl_cntrl, 0, 0, 0);
+         }
+ #endif
+@@ -393,6 +478,11 @@ static void controller_sdl_shutdown(void) {
+             SDL_GameControllerClose(sdl_cntrl);
+             sdl_cntrl = NULL;
+         }
++        if (sdl_joystick) {
++            SDL_JoystickClose(sdl_joystick);
++            sdl_joystick = NULL;
++        }
++        sLastLockedInstId = -1;
+         SDL_QuitSubSystem(SDL_INIT_GAMECONTROLLER);
+     }
+ 
