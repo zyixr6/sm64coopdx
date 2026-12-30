@@ -114,7 +114,7 @@ jobs:
         run: |
           set -e
           cd build-src
-          make -j$(nproc)
+          make -j$(nproc) EXTRA_CFLAGS="-D_WIN32_WINNT=0x0601 -Wno-implicit-function-declaration"
 
       - name: Verify --join-coopnet support and package zip
         shell: msys2 {0}
