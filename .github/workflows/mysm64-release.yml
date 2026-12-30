@@ -1,0 +1,157 @@
+name: MySM64 CoopDX Auto-Sync & Release
+
+on:
+  schedule:
+    - cron: "0 8 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Upstream sm64coopdx tag (leave blank for latest release)"
+        required: false
+        default: ""
+      force:
+        description: "Rebuild and overwrite release even if tag already exists"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - name: Check latest upstream sm64coopdx release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG=$(gh api repos/coop-deluxe/sm64coopdx/releases/latest --jq .tag_name)
+          fi
+          echo "Upstream tag: $TAG"
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+(\.[0-9]+)+$'; then
+            echo "Skipping non-stable tag: $TAG"
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          if [ "$FORCE" != "true" ] && gh release view "$TAG" -R "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release $TAG already exists on ${{ github.repository }}."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Release $TAG needs to be built."
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build-and-release:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
+    runs-on: windows-latest
+    steps:
+      - name: Checkout fork metadata (patch file)
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            patches
+
+      - name: Install MSYS2 MinGW64 build tools
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: mingw64
+          update: true
+          install: >
+            unzip
+            make
+            git
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-glew
+            mingw-w64-x86_64-SDL2
+            python3
+            zip
+
+      - name: Fetch upstream tag and apply MySM64 patch
+        id: patch
+        shell: msys2 {0}
+        env:
+          TAG: ${{ needs.check-upstream.outputs.tag }}
+        run: |
+          set -e
+          rm -rf build-src
+          git clone --depth 1 --branch "$TAG" https://github.com/coop-deluxe/sm64coopdx.git build-src
+          cd build-src
+          if ! git apply --3way --whitespace=nowarn ../patches/mysm64-join-coopnet.patch; then
+            echo "patch_failed=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          echo "Patch applied cleanly to $TAG"
+
+      - name: Open issue on patch conflict
+        if: failure() && steps.patch.outcome == 'failure'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.tag }}
+        run: |
+          $existing = gh issue list -R "${{ github.repository }}" --state open --search "Patch conflict on upstream $env:TAG in:title" --json number --jq "length"
+          if ($existing -eq "0") {
+            gh issue create -R "${{ github.repository }}" `
+              --title "Patch conflict on upstream $env:TAG" `
+              --body "The automated MySM64 CoopDX build failed to apply ``patches/mysm64-join-coopnet.patch`` onto upstream ``coop-deluxe/sm64coopdx`` tag ``$env:TAG``. Update the patch and re-run the workflow."
+          }
+
+      - name: Build sm64coopdx for Windows
+        shell: msys2 {0}
+        run: |
+          set -e
+          cd build-src
+          make -j$(nproc)
+
+      - name: Verify --join-coopnet support and package zip
+        shell: msys2 {0}
+        run: |
+          set -e
+          cd build-src/build/us_pc
+          if ! grep -qa -- "--join-coopnet" sm64coopdx.exe; then
+            echo "ERROR: --join-coopnet marker missing from built sm64coopdx.exe!"
+            exit 1
+          fi
+          ITEMS=()
+          for item in dynos lang mods palettes coop.map discord_game_sdk.dll sm64coopdx.exe coopdx_updater.exe; do
+            if [ -e "$item" ]; then
+              ITEMS+=("$item")
+            fi
+          done
+          zip -r sm64coopdx_Windows.zip "${ITEMS[@]}"
+          ls -lh sm64coopdx_Windows.zip
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-upstream.outputs.tag }}
+        run: |
+          $zip = "build-src/build/us_pc/sm64coopdx_Windows.zip"
+          $notes = "Automated MySM64 build of SM64CoopDX $env:TAG with ``--join-coopnet <password>`` automatic party join support.`n`nBased on upstream release ``coop-deluxe/sm64coopdx`` $env:TAG."
+          $exists = $true
+          try {
+            gh release view $env:TAG -R "${{ github.repository }}" | Out-Null
+            if ($LASTEXITCODE -ne 0) { $exists = $false }
+          } catch { $exists = $false }
+          if ($exists) {
+            gh release upload $env:TAG $zip --clobber -R "${{ github.repository }}"
+          } else {
+            gh release create $env:TAG $zip `
+              -R "${{ github.repository }}" `
+              --title "MySM64 CoopDX $env:TAG" `
+              --notes $notes
+          }
